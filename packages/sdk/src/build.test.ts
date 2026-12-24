@@ -10,9 +10,16 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
  * the type declarations, which the checks here don't need).
  */
 const SDK_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const freshBuild = process.env.FLAGGR_TEST_FRESH_SDK_DIST === "1";
 let outDir = "";
 
 beforeAll(() => {
+  // Quality Scan sets this only after its clean same-job SDK build succeeds.
+  // Running Vitest on its own still exercises the build in an isolated directory.
+  if (freshBuild) {
+    outDir = path.join(SDK_DIR, "dist");
+    return;
+  }
   outDir = mkdtempSync(path.join(tmpdir(), "flaggr-sdk-build-"));
   execFileSync(
     process.execPath,
@@ -27,7 +34,7 @@ beforeAll(() => {
 }, 120_000);
 
 afterAll(() => {
-  if (outDir) rmSync(outDir, { recursive: true, force: true });
+  if (outDir && !freshBuild) rmSync(outDir, { recursive: true, force: true });
 });
 
 const built = (file: string) => readFileSync(path.join(outDir, file), "utf8");

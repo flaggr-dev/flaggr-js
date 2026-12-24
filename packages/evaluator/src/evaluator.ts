@@ -245,7 +245,9 @@ export class Evaluator {
     const contextValue =
       condition.property === "targetingKey"
         ? context.targetingKey
-        : context[condition.property];
+        : Object.prototype.hasOwnProperty.call(context, condition.property)
+          ? context[condition.property]
+          : undefined;
     const exists = contextValue !== undefined && contextValue !== null;
 
     switch (condition.operator) {
@@ -329,11 +331,7 @@ export class Evaluator {
           typeof contextValue === "string" &&
           typeof condition.value === "string"
         ) {
-          try {
-            return new RegExp(condition.value).test(contextValue);
-          } catch {
-            return false;
-          }
+          return safeRegexTest(condition.value, contextValue);
         }
         return false;
 
@@ -496,6 +494,116 @@ export function isWithinSchedule(
 function parseTimeMinutes(t: string): number {
   const [h, m] = t.split(":").map(Number);
   return (h || 0) * 60 + (m || 0);
+}
+
+const MAX_REGEX_PATTERN_LEN = 512;
+const MAX_REGEX_INPUT_LEN = 4096;
+const MAX_REGEX_CACHE = 256;
+const regexCache = new Map<string, RegExp>();
+
+/**
+ * Reject regex constructs known to trigger catastrophic backtracking (ReDoS):
+ * backreferences, lookarounds, quantified groups containing quantifiers or
+ * alternations, adjacent wildcards, and oversized bounded repetitions.
+ */
+function isSafeLinearRegex(pattern: string): boolean {
+  if (pattern.length > MAX_REGEX_PATTERN_LEN) return false;
+  if (pattern.length === 0) return true;
+  if (/\\([1-9]|k<)/.test(pattern) || /\(\?<?[=!]/.test(pattern)) return false;
+
+  const stack: Array<{ hasQuantifier: boolean; hasAlternation: boolean }> = [];
+  let inCharClass = false;
+  let escaped = false;
+  let prevWasUnboundedWildcard = false;
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      prevWasUnboundedWildcard = false;
+      continue;
+    }
+    if (ch === "(") {
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      prevWasUnboundedWildcard = false;
+      continue;
+    }
+    if (ch === "|") {
+      if (stack.length > 0) stack[stack.length - 1].hasAlternation = true;
+      prevWasUnboundedWildcard = false;
+      continue;
+    }
+    if (ch === ")") {
+      const group = stack.pop();
+      if (!group) return false;
+      const next = pattern[i + 1];
+      const quantified = next === "*" || next === "+" || next === "{" || next === "?";
+      if (quantified && (group.hasQuantifier || group.hasAlternation)) return false;
+      if (stack.length > 0) {
+        if (group.hasQuantifier || quantified) stack[stack.length - 1].hasQuantifier = true;
+        if (group.hasAlternation) stack[stack.length - 1].hasAlternation = true;
+      }
+      prevWasUnboundedWildcard = false;
+      continue;
+    }
+    if (ch === "*" || ch === "+") {
+      if (stack.length > 0) stack[stack.length - 1].hasQuantifier = true;
+      if (i > 0 && pattern[i - 1] === ".") {
+        if (prevWasUnboundedWildcard) return false;
+        prevWasUnboundedWildcard = true;
+      }
+      continue;
+    }
+    if (ch === "{") {
+      const closeIdx = pattern.indexOf("}", i + 1);
+      if (closeIdx > i + 1) {
+        const match = /^(\d+)(?:,(\d*))?$/.exec(pattern.slice(i + 1, closeIdx));
+        if (match) {
+          const min = Number(match[1]);
+          const max = match[2] ? Number(match[2]) : min;
+          if (min > 100 || max > 100) return false;
+          if (stack.length > 0) stack[stack.length - 1].hasQuantifier = true;
+          i = closeIdx;
+          continue;
+        }
+      }
+    }
+  }
+  return stack.length === 0 && !inCharClass;
+}
+
+function safeRegexTest(pattern: string, input: string): boolean {
+  if (input.length > MAX_REGEX_INPUT_LEN || !isSafeLinearRegex(pattern)) return false;
+  let re = regexCache.get(pattern);
+  if (!re) {
+    try {
+      re = new RegExp(pattern);
+    } catch {
+      return false;
+    }
+    if (regexCache.size >= MAX_REGEX_CACHE) {
+      const oldest = regexCache.keys().next().value;
+      if (oldest !== undefined) regexCache.delete(oldest);
+    }
+    regexCache.set(pattern, re);
+  }
+  try {
+    return re.test(input);
+  } catch {
+    return false;
+  }
 }
 
 /**

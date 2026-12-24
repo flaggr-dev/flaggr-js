@@ -731,7 +731,20 @@ function propagatesTo(url: string, targets: Array<string | RegExp> | undefined):
     return false;
   }
   if (!targets) return absolute.origin === new URL(window.location.href).origin;
-  return targets.some((target) => (typeof target === "string" ? absolute.href.startsWith(target) : target.test(absolute.href)));
+  return targets.some((target) => {
+    if (typeof target !== "string") return target.test(absolute.href);
+    // Match exact origin + path boundary when target is an absolute URL to prevent
+    // host-prefix confusion (e.g. https://api.example.com matching api.example.com.evil.com).
+    try {
+      const targetUrl = new URL(target);
+      if (absolute.origin !== targetUrl.origin) return false;
+      const basePath = targetUrl.pathname;
+      if (basePath === "/" || basePath === "") return true;
+      return absolute.pathname === basePath || absolute.pathname.startsWith(basePath.endsWith("/") ? basePath : `${basePath}/`);
+    } catch {
+      return absolute.href.startsWith(target);
+    }
+  });
 }
 
 function safeJson(value: unknown): string {
