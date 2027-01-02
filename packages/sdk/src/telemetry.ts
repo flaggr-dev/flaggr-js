@@ -5,6 +5,8 @@
  * flushes to POST /api/analytics/sdk-telemetry — the same ingest the
  * platform's web provider uses, so CDN/script-tag installs get the same
  * analytics surface (flag↔vital correlation, cache efficiency, error links).
+ * It also reports how many evaluations failed, which is what a rollout's
+ * error limit stops on.
  *
  * The endpoint takes only the project's SDK key (or a project API token):
  * the client's `apiKey`. Without one the plugin sends nothing, and once the
@@ -124,6 +126,8 @@ function sendOnPageHide(url: string, body: string, onResponse: (response: Respon
 
 interface FlagAgg {
   evaluations: number;
+  /** Evaluations that failed and gave the caller its fallback. */
+  errors: number;
   cacheHits: number;
   cacheMisses: number;
   totalDurationMs: number;
@@ -163,12 +167,12 @@ export function flaggrTelemetry(options: TelemetryOptions = {}): FlaggrPlugin {
   let refused = false;
   const requests: { durationMs: number; ok: boolean }[] = [];
 
-  function agg(flagKey: string, result: EvaluationResult, durationMs: number, cached: boolean) {
-    const key = flagKey;
-    let a = flagStats.get(key);
+  function statsFor(flagKey: string): FlagAgg {
+    let a = flagStats.get(flagKey);
     if (!a) {
       a = {
         evaluations: 0,
+        errors: 0,
         cacheHits: 0,
         cacheMisses: 0,
         totalDurationMs: 0,
@@ -176,8 +180,13 @@ export function flaggrTelemetry(options: TelemetryOptions = {}): FlaggrPlugin {
         maxDurationMs: 0,
         variants: new Map(),
       };
-      flagStats.set(key, a);
+      flagStats.set(flagKey, a);
     }
+    return a;
+  }
+
+  function agg(flagKey: string, result: EvaluationResult, durationMs: number, cached: boolean) {
+    const a = statsFor(flagKey);
     a.evaluations++;
     if (cached) a.cacheHits++; else a.cacheMisses++;
     a.totalDurationMs += durationMs;
@@ -198,6 +207,7 @@ export function flaggrTelemetry(options: TelemetryOptions = {}): FlaggrPlugin {
       .map(([flagKey, a]) => ({
       flagKey,
       evaluations: a.evaluations,
+      errors: a.errors,
       cacheHits: a.cacheHits,
       cacheMisses: a.cacheMisses,
         totalDurationMs: a.totalDurationMs,
@@ -208,6 +218,7 @@ export function flaggrTelemetry(options: TelemetryOptions = {}): FlaggrPlugin {
     // Reset counters — keep the entries so variants maps stay warm.
     for (const a of flagStats.values()) {
       a.evaluations = 0;
+      a.errors = 0;
       a.cacheHits = 0;
       a.cacheMisses = 0;
       a.totalDurationMs = 0;
@@ -230,6 +241,10 @@ export function flaggrTelemetry(options: TelemetryOptions = {}): FlaggrPlugin {
       empty: summaries.length === 0 && vitals.length === 0 && errors.length === 0,
       batch: {
         serviceId: client?.getConfig().serviceId,
+        // Which rollout a failed evaluation counts against, and whether one
+        // machine speaks for many users: the app's error limit reads both.
+        environment: client?.getConfig().environment || "production",
+        server: typeof window === "undefined",
         sessionId,
         summaries,
         vitals,
@@ -381,12 +396,15 @@ export function flaggrTelemetry(options: TelemetryOptions = {}): FlaggrPlugin {
     },
 
     onEvaluateError(flagKey: string, _error: Error, durationMs: number) {
-      const a = flagStats.get(flagKey);
-      if (a) {
-        a.evaluations++;
-        a.cacheMisses++;
-        a.totalDurationMs += durationMs;
-      }
+      // Offline, every request fails: that says nothing about the flag.
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+      const a = statsFor(flagKey);
+      a.evaluations++;
+      a.errors++;
+      a.cacheMisses++;
+      a.totalDurationMs += durationMs;
+      if (durationMs < a.minDurationMs) a.minDurationMs = durationMs;
+      if (durationMs > a.maxDurationMs) a.maxDurationMs = durationMs;
     },
 
     onRequest(info: RequestInfo) {

@@ -482,3 +482,42 @@ describe("flaggrTelemetry and the 64 KiB keepalive budget", () => {
     expect(JSON.parse(init!.body!).apiKey).toBeUndefined();
   });
 });
+
+describe("flaggrTelemetry failed evaluations", () => {
+  /** The body of the batch a server's plugin sends when it is destroyed. */
+  function sent(run: (plugin: ReturnType<typeof flaggrTelemetry>) => void) {
+    const fetchMock = okFetch();
+    const plugin = flaggrTelemetry({ vitals: false, errors: false });
+    plugin.onInit?.(fakeClient(KEY));
+    run(plugin);
+    plugin.onDestroy?.();
+    return fetchMock.mock.calls.length ? JSON.parse(fetchMock.mock.calls[0][1]!.body!) : null;
+  }
+
+  it("reports how many of a flag's evaluations failed, with the environment and that it is a server", () => {
+    const body = sent((plugin) => {
+      plugin.onEvaluateComplete?.("new-nav", { value: true, reason: "STATIC", variant: "on" }, 2);
+      plugin.onEvaluateError?.("new-nav", new Error("HTTP 503"), 30);
+      plugin.onEvaluateError?.("new-nav", new Error("HTTP 503"), 30);
+    });
+    expect(body).toMatchObject({ serviceId: "web", environment: "production", server: true });
+    expect(body.summaries).toEqual([expect.objectContaining({ flagKey: "new-nav", evaluations: 3, errors: 2, variant: "on" })]);
+  });
+
+  it("reports a flag that never evaluated", () => {
+    const body = sent((plugin) => plugin.onEvaluateError?.("checkout", new Error("HTTP 503"), 30));
+    expect(body.summaries).toEqual([
+      expect.objectContaining({ flagKey: "checkout", evaluations: 1, errors: 1, minDurationMs: 30, maxDurationMs: 30 }),
+    ]);
+  });
+
+  it("says 0 when none failed: the ingest tells that from an SDK that doesn't report failures", () => {
+    const body = sent((plugin) => plugin.onEvaluateComplete?.("new-nav", { value: true, reason: "STATIC" }, 2));
+    expect(body.summaries[0].errors).toBe(0);
+  });
+
+  it("doesn't count failures while the browser is offline", () => {
+    stubPage({ onLine: false });
+    expect(sent((plugin) => plugin.onEvaluateError?.("new-nav", new TypeError("Failed to fetch"), 1))).toBeNull();
+  });
+});

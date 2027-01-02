@@ -17,6 +17,7 @@ import {
 } from "@flaggr/evaluator";
 import type { FlagConfig } from "@flaggr/evaluator";
 import { appBaseUrl } from "./app-url";
+import { canonicalizeContext, fnv32, snapshotContext } from "./context-key";
 import { openEventStream } from "./event-stream";
 import { exposeFlag, forgetFlags, shouldExpose, withdrawFlag } from "./expose-flags";
 import { postWithKeepalive } from "./keepalive";
@@ -57,11 +58,15 @@ type PluginEvent =
  */
 const MAX_PENDING_PLUGIN_CALLS = 1_000;
 
+/** Default cap on cached evaluation entries (base + per-context) kept in memory. */
+const DEFAULT_MAX_CACHE_ENTRIES = 10_000;
+
 interface CacheEntry {
   value: FlagValue;
   reason: string;
   variant?: string;
   expiresAt: number;
+  seq: number;
 }
 
 /** One flag's result from either batch API (see fetchBatchChunk). */
@@ -71,16 +76,6 @@ interface BatchResult {
   value?: FlagValue;
   reason?: string;
   variant?: string;
-}
-
-/** FNV-1a 32-bit — stable key component for auth-scoped snapshots. */
-function fnv32(input: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < input.length; i++) {
-    hash ^= input.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return hash.toString(16);
 }
 
 /** Shape of the data-plane `configuration_sync` SSE payload. */
@@ -108,9 +103,16 @@ export class FlaggrClient implements FlaggrClientInstance {
   private context: EvaluationContext;
   /** true when this.context has keys — skips spread-merge on the hot path */
   private hasBaseContext = false;
-  /** Memoized context serializations — the same object re-evaluates for free */
-  private contextKeys = new WeakMap<EvaluationContext, string>();
-  private cache: Map<string, CacheEntry> = new Map();
+  /** Cached evaluations for the client's own base context, keyed strictly by flagKey. */
+  private baseCache: Map<string, CacheEntry> = new Map();
+  /** Cached evaluations for per-call contexts: flagKey → canonicalContext → entry. */
+  private contextCache: Map<string, Map<string, CacheEntry>> = new Map();
+  /** Total entries currently stored across all maps in contextCache. */
+  private contextCacheSize = 0;
+  /** Upper bound on baseCache.size + contextCacheSize. */
+  private maxCacheEntries: number;
+  /** Monotonic counter for O(1) oldest-entry eviction ordering. */
+  private cacheSeq = 0;
   /** Flag configurations pushed by configuration_sync — enables local eval */
   private flagConfigs: Map<string, FlagConfig> = new Map();
   private configVersion?: string;
@@ -191,7 +193,13 @@ export class FlaggrClient implements FlaggrClientInstance {
     this.explicitConfig = config;
     this.exposeFlags = shouldExpose(config.exposeFlags);
     this.plugins = config.plugins ?? [];
-    this.context = config.context ?? {};
+    this.maxCacheEntries =
+      config.maxCacheEntries !== undefined &&
+      Number.isFinite(config.maxCacheEntries) &&
+      config.maxCacheEntries >= 0
+        ? Math.floor(config.maxCacheEntries)
+        : DEFAULT_MAX_CACHE_ENTRIES;
+    this.context = config.context ? snapshotContext(config.context) : {};
     this.hasBaseContext = Object.keys(this.context).length > 0;
     // Auth scope of the persisted flag snapshot: set before the bootstrap
     // below, which persists one when remoteConfig is on.
@@ -576,14 +584,14 @@ export class FlaggrClient implements FlaggrClientInstance {
     // What the listeners last heard: the entry for the client's own context,
     // which the refresh evaluates with. Never a per-call context's value.
     const oldValues = new Map<string, FlagValue>();
-    for (const [cacheKey, entry] of this.cache) {
-      if (cacheKey.includes("|")) continue; // a per-call context's
-      keys.add(cacheKey);
-      oldValues.set(cacheKey, entry.value);
+    for (const [flagKey, entry] of this.baseCache) {
+      keys.add(flagKey);
+      oldValues.set(flagKey, entry.value);
     }
-    for (const cacheKey of [...this.cache.keys()]) {
-      if (cacheKey.includes("|") || keys.has(cacheKey)) this.cache.delete(cacheKey);
+    for (const flagKey of keys) {
+      this.baseCache.delete(flagKey);
     }
+    this.clearContextCache();
     if (keys.size === 0) return;
     const requests = [...keys].map((flagKey) => ({
       flagKey,
@@ -597,7 +605,7 @@ export class FlaggrClient implements FlaggrClientInstance {
         // No value of its own: only the default this refresh asked with (it
         // doesn't know the callers'). Not served from the cache — the next
         // evaluation asks again, with its own default — nor announced.
-        this.cache.delete(flagKey);
+        this.baseCache.delete(flagKey);
         continue;
       }
       const oldValue = oldValues.get(flagKey);
@@ -702,8 +710,12 @@ export class FlaggrClient implements FlaggrClientInstance {
    * the config has one, else the caller's `defaultValue`.
    */
   private fallbackFor<T extends FlagValue>(flagKey: string, defaultValue: T): T {
-    const entry = this.config.defaults?.[flagKey];
-    return entry !== undefined ? (entry as T) : defaultValue;
+    const defaults = this.config.defaults;
+    if (defaults && Object.prototype.hasOwnProperty.call(defaults, flagKey)) {
+      const entry = defaults[flagKey];
+      if (entry !== undefined) return entry as T;
+    }
+    return defaultValue;
   }
 
   /**
@@ -762,6 +774,7 @@ export class FlaggrClient implements FlaggrClientInstance {
           : context);
     const start = performance.now();
     if (!hasKeys(context)) this.ownEvaluated.add(flagKey);
+    const ctxKey = this.contextKeyFor(context);
 
     // Notify plugins: before evaluation
     if (this.plugins.length) {
@@ -770,7 +783,7 @@ export class FlaggrClient implements FlaggrClientInstance {
 
     try {
       // Check cache
-      const cached = this.getCached(flagKey, context);
+      const cached = this.getCachedByKey(flagKey, ctxKey);
       if (cached) {
         const duration = performance.now() - start;
         const result: EvaluationResult<T> = {
@@ -787,7 +800,7 @@ export class FlaggrClient implements FlaggrClientInstance {
       // hot path: microseconds, no network, no await-worthy work.
       const local = this.tryLocalEval<T>(flagKey, mergeContext());
       if (local) {
-        this.setCache(flagKey, local, context);
+        this.setCacheByKey(flagKey, ctxKey, local);
         this.trackVariant(flagKey, local, context);
         this.expose(flagKey, local, context);
         const duration = performance.now() - start;
@@ -801,21 +814,27 @@ export class FlaggrClient implements FlaggrClientInstance {
       // `defaults` entry is only the fallback: the flag is evaluated all the
       // same, and the entry stands in for defaultValue (not found, failure).
       const version = this.contextVersion;
+      const contextSnapshot = context ? snapshotContext(context) : undefined;
+      const mergedSnapshot = !contextSnapshot
+        ? this.context
+        : this.hasBaseContext
+          ? { ...this.context, ...contextSnapshot }
+          : contextSnapshot;
       await this.configReady;
       const result = await this.remoteEvaluateDeduped<T>(
         flagKey,
         this.fallbackFor(flagKey, defaultValue),
-        mergeContext()
+        mergedSnapshot
       );
       const duration = performance.now() - start;
 
       // A result for the context before a setContext reaches the caller,
       // but isn't cached, tracked or published as the new context's.
       if (version === this.contextVersion) {
-        this.setCache(flagKey, result, context);
+        this.setCacheByKey(flagKey, ctxKey, result);
         // Track variant for outcome correlation
-        this.trackVariant(flagKey, result, context);
-        this.expose(flagKey, result, context);
+        this.trackVariant(flagKey, result, contextSnapshot);
+        this.expose(flagKey, result, contextSnapshot);
       }
 
       // Notify plugins: after evaluation
@@ -845,7 +864,8 @@ export class FlaggrClient implements FlaggrClientInstance {
    * Evaluate many flags with at most one network roundtrip. Flags resolvable
    * from cache or the streamed configuration never hit the network; the
    * remote-only remainder is posted to /api/flags/evaluate/batch in chunks
-   * of 100 (the endpoint's per-request cap).
+   * of 100 (the endpoint's per-request cap). Plugins hear of each flag's
+   * result once the batch is done, a failed one through onEvaluateError.
    */
   async evaluateBatch(
     requests: Array<{ flagKey: string; defaultValue: FlagValue }>,
@@ -854,7 +874,19 @@ export class FlaggrClient implements FlaggrClientInstance {
     if (!hasKeys(context)) {
       for (const { flagKey } of requests) this.ownEvaluated.add(flagKey);
     }
-    return this.evaluateMany(requests, context, false);
+    const start = performance.now();
+    const results = await this.evaluateMany(requests, context, false);
+    if (this.plugins.length) {
+      const duration = performance.now() - start;
+      for (const [flagKey, result] of results) {
+        if (result.reason === "ERROR") {
+          this.callPlugins("onEvaluateError", flagKey, new Error(result.errorMessage ?? "Evaluation failed"), duration);
+        } else {
+          this.callPlugins("onEvaluateComplete", flagKey, result, duration);
+        }
+      }
+    }
+    return results;
   }
 
   /**
@@ -876,11 +908,12 @@ export class FlaggrClient implements FlaggrClientInstance {
           ? { ...this.context, ...context }
           : context);
     const version = this.contextVersion;
+    const ctxKey = this.contextKeyFor(context);
     const results = new Map<string, EvaluationResult>();
     const remoteNeeded: Array<{ flagKey: string; defaultValue: FlagValue }> = [];
 
     for (const { flagKey, defaultValue } of requests) {
-      const cached = this.getCached(flagKey, context);
+      const cached = this.getCachedByKey(flagKey, ctxKey);
       if (cached) {
         this.expose(flagKey, cached, context);
         results.set(flagKey, {
@@ -892,7 +925,7 @@ export class FlaggrClient implements FlaggrClientInstance {
       }
       const local = this.tryLocalEval(flagKey, mergeContext());
       if (local) {
-        this.setCache(flagKey, local, context);
+        this.setCacheByKey(flagKey, ctxKey, local);
         if (!refresh || this.ownEvaluated.has(flagKey)) this.trackVariant(flagKey, local, context);
         this.expose(flagKey, local, context);
         results.set(flagKey, local);
@@ -901,6 +934,17 @@ export class FlaggrClient implements FlaggrClientInstance {
       // A `defaults` entry stands in for defaultValue, as in evaluate().
       remoteNeeded.push({ flagKey, defaultValue: this.fallbackFor(flagKey, defaultValue) });
     }
+
+    const contextSnapshot =
+      remoteNeeded.length > 0 && context ? snapshotContext(context) : undefined;
+    const mergedSnapshot =
+      remoteNeeded.length > 0
+        ? !contextSnapshot
+          ? this.context
+          : this.hasBaseContext
+            ? { ...this.context, ...contextSnapshot }
+            : contextSnapshot
+        : this.context;
 
     await this.configReady;
 
@@ -912,7 +956,13 @@ export class FlaggrClient implements FlaggrClientInstance {
       chunks.push(remoteNeeded.slice(i, i + 100));
     }
     for (let i = 0; i < chunks.length; i += CHUNK_CONCURRENCY) {
-      await Promise.all(chunks.slice(i, i + CHUNK_CONCURRENCY).map((chunk) => this.fetchBatchChunk(chunk, mergeContext(), context, results, version, refresh)));
+      await Promise.all(
+        chunks
+          .slice(i, i + CHUNK_CONCURRENCY)
+          .map((chunk) =>
+            this.fetchBatchChunk(chunk, mergedSnapshot, contextSnapshot, ctxKey, results, version, refresh)
+          )
+      );
     }
 
     return results;
@@ -922,6 +972,7 @@ export class FlaggrClient implements FlaggrClientInstance {
     chunk: Array<{ flagKey: string; defaultValue: FlagValue }>,
     mergedContext: EvaluationContext,
     context: EvaluationContext | undefined,
+    ctxKey: string | null,
     results: Map<string, EvaluationResult>,
     /** contextVersion when the batch started (see evaluate's remote path). */
     version: number,
@@ -968,7 +1019,7 @@ export class FlaggrClient implements FlaggrClientInstance {
               }
             : { value: defaultValue, reason: "ERROR", errorMessage: "Flag missing from batch response" };
           if (version === this.contextVersion) {
-            this.setCache(flagKey, result, context);
+            this.setCacheByKey(flagKey, ctxKey, result);
             if (!refresh || this.ownEvaluated.has(flagKey)) this.trackVariant(flagKey, result, context);
             this.expose(flagKey, result, context);
           }
@@ -986,11 +1037,11 @@ export class FlaggrClient implements FlaggrClientInstance {
   }
 
   setContext(context: EvaluationContext): void {
-    this.context = context;
+    this.context = context ? snapshotContext(context) : {};
     this.contextVersion++;
-    this.hasBaseContext = Object.keys(context).length > 0;
+    this.hasBaseContext = Object.keys(this.context).length > 0;
     // Invalidate cache on context change
-    this.cache.clear();
+    this.clearCache();
     // The flags the page uses (watched, or published by this client) may
     // resolve differently under the new context. What this client published
     // is forgotten (its keys are kept, see forgetFlags), so each flag's next
@@ -1006,7 +1057,7 @@ export class FlaggrClient implements FlaggrClientInstance {
         (!listeners && (!this.exposed.has(flagKey) || this.perCall.has(flagKey))) ||
         !isLocallyEvaluable(flag)
       ) continue;
-      const next = Evaluator.evaluate(flag, context);
+      const next = Evaluator.evaluate(flag, this.context);
       // The value the app now shows for this flag: what an outcome goes to.
       if (this.ownEvaluated.has(flagKey)) this.trackVariant(flagKey, next as EvaluationResult);
       this.expose(flagKey, next); // in use, so no `pushed` check needed
@@ -1129,7 +1180,7 @@ export class FlaggrClient implements FlaggrClientInstance {
     this.stream?.close();
     this.stream = null;
     this.stopBatchTimer();
-    this.cache.clear();
+    this.clearCache();
     this.flagConfigs.clear();
     this.flagChangeListeners.clear();
     this.connectionListeners.clear();
@@ -1275,9 +1326,9 @@ export class FlaggrClient implements FlaggrClientInstance {
     defaultValue: T,
     context: EvaluationContext
   ): Promise<EvaluationResult<T>> {
-    // Key includes the context — different targeting inputs must not share
-    // a response. WeakMap-memoized so the same context object is free.
-    const dedupeKey = this.cacheKeyFor(flagKey, context);
+    // Key includes the canonical context fingerprint — different targeting
+    // inputs (and flag keys containing `|`) must never collide or share a response.
+    const dedupeKey = `${JSON.stringify(flagKey)}|${canonicalizeContext(context)}`;
     const pending = this.inflight.get(dedupeKey);
     if (pending) {
       return pending as Promise<EvaluationResult<T>>;
@@ -1332,48 +1383,152 @@ export class FlaggrClient implements FlaggrClientInstance {
   }
 
   /**
-   * Cache key including a per-call context fingerprint when one is supplied.
-   * Without it, a result evaluated for context A would be served to context
-   * B. The base context (`setContext`) doesn't need keying — it clears the
-   * whole cache on change.
+   * Canonical per-call context key, or null when the evaluation uses the
+   * client's own base context (empty or omitted per-call context). Computed
+   * fresh on every call so in-place mutations never collide with stale entries.
    */
-  private cacheKeyFor(flagKey: string, context?: EvaluationContext): string {
-    if (!context) return flagKey;
-    let k = this.contextKeys.get(context);
-    if (k === undefined) {
-      k = `|${JSON.stringify(context)}`;
-      this.contextKeys.set(context, k);
+  private contextKeyFor(context?: EvaluationContext): string | null {
+    if (!hasKeys(context)) return null;
+    if (this.hasBaseContext) {
+      for (const key of Object.keys(context)) {
+        if (
+          context[key] === undefined &&
+          Object.prototype.hasOwnProperty.call(this.context, key)
+        ) {
+          return `m:${canonicalizeContext({ ...this.context, ...context })}`;
+        }
+      }
     }
-    return flagKey + k;
+    return canonicalizeContext(context);
   }
 
-  /** Remove a flag's cached entries across all context variants. */
+  /** Clear both base and per-context caches. */
+  private clearCache(): void {
+    this.baseCache.clear();
+    this.contextCache.clear();
+    this.contextCacheSize = 0;
+  }
+
+  /** Clear all per-call context cache entries while keeping baseCache intact. */
+  private clearContextCache(): void {
+    this.contextCache.clear();
+    this.contextCacheSize = 0;
+  }
+
+  /** Remove a flag's cached entries across all context variants in O(1). */
   private deleteFlagCacheEntries(flagKey: string): void {
-    this.cache.delete(flagKey);
-    const prefix = `${flagKey}|`;
-    for (const key of [...this.cache.keys()]) {
-      if (key.startsWith(prefix)) this.cache.delete(key);
+    this.baseCache.delete(flagKey);
+    const perFlag = this.contextCache.get(flagKey);
+    if (perFlag) {
+      this.contextCacheSize -= perFlag.size;
+      this.contextCache.delete(flagKey);
     }
   }
 
   private getCached(flagKey: string, context?: EvaluationContext): CacheEntry | null {
-    const key = this.cacheKeyFor(flagKey, context);
-    const entry = this.cache.get(key);
+    return this.getCachedByKey(flagKey, this.contextKeyFor(context));
+  }
+
+  private getCachedByKey(flagKey: string, ctxKey: string | null): CacheEntry | null {
+    if (ctxKey === null) {
+      const entry = this.baseCache.get(flagKey);
+      if (!entry) return null;
+      if (Date.now() > entry.expiresAt) {
+        this.baseCache.delete(flagKey);
+        return null;
+      }
+      return entry;
+    }
+    const perFlag = this.contextCache.get(flagKey);
+    if (!perFlag) return null;
+    const entry = perFlag.get(ctxKey);
     if (!entry) return null;
     if (Date.now() > entry.expiresAt) {
-      this.cache.delete(key);
+      perFlag.delete(ctxKey);
+      this.contextCacheSize--;
+      if (perFlag.size === 0) this.contextCache.delete(flagKey);
       return null;
     }
     return entry;
   }
 
   private setCache(flagKey: string, result: EvaluationResult, context?: EvaluationContext): void {
-    this.cache.set(this.cacheKeyFor(flagKey, context), {
+    this.setCacheByKey(flagKey, this.contextKeyFor(context), result);
+  }
+
+  private setCacheByKey(
+    flagKey: string,
+    ctxKey: string | null,
+    result: EvaluationResult
+  ): void {
+    if (this.maxCacheEntries <= 0) return;
+
+    const entry: CacheEntry = {
       value: result.value,
       reason: result.reason,
       variant: result.variant,
       expiresAt: Date.now() + this.config.cacheTtl,
-    });
+      seq: ++this.cacheSeq,
+    };
+
+    if (ctxKey === null) {
+      const existed = this.baseCache.delete(flagKey);
+      if (!existed) {
+        while (this.baseCache.size + this.contextCacheSize >= this.maxCacheEntries) {
+          if (!this.evictOldestCacheEntry()) break;
+        }
+      }
+      this.baseCache.set(flagKey, entry);
+      return;
+    }
+
+    let perFlag = this.contextCache.get(flagKey);
+    const existed = perFlag?.delete(ctxKey) ?? false;
+    if (existed) {
+      this.contextCacheSize--;
+    } else {
+      while (this.baseCache.size + this.contextCacheSize >= this.maxCacheEntries) {
+        if (!this.evictOldestCacheEntry()) break;
+      }
+      perFlag = this.contextCache.get(flagKey);
+    }
+
+    if (!perFlag) {
+      perFlag = new Map();
+      this.contextCache.set(flagKey, perFlag);
+    }
+    perFlag.set(ctxKey, entry);
+    this.contextCacheSize++;
+  }
+
+  private evictOldestCacheEntry(): boolean {
+    const baseFirst = this.baseCache.entries().next();
+    const ctxFlagFirst = this.contextCache.entries().next();
+
+    const hasBase = !baseFirst.done;
+    const hasCtx = !ctxFlagFirst.done;
+    if (!hasBase && !hasCtx) return false;
+
+    if (hasCtx) {
+      const [flagKey, perFlag] = ctxFlagFirst.value;
+      const ctxFirst = perFlag.entries().next();
+      if (ctxFirst.done) {
+        this.contextCache.delete(flagKey);
+        return this.evictOldestCacheEntry();
+      }
+      if (!hasBase || ctxFirst.value[1].seq <= baseFirst.value[1].seq) {
+        perFlag.delete(ctxFirst.value[0]);
+        this.contextCacheSize--;
+        if (perFlag.size === 0) this.contextCache.delete(flagKey);
+        return true;
+      }
+    }
+
+    if (hasBase) {
+      this.baseCache.delete(baseFirst.value[0]);
+      return true;
+    }
+    return false;
   }
 
   private setConnectionState(state: ConnectionState): void {
@@ -1423,12 +1578,15 @@ export class FlaggrClient implements FlaggrClientInstance {
     }
 
     // Flags removed from the configuration must not serve stale values.
-    // Context-variant keys are `flagKey|{...}` — compare on the base key.
-    for (const cacheKey of [...this.cache.keys()]) {
-      const pipeIndex = cacheKey.indexOf("|");
-      const baseKey = pipeIndex === -1 ? cacheKey : cacheKey.slice(0, pipeIndex);
-      if (!next.has(baseKey)) {
-        this.cache.delete(cacheKey);
+    for (const flagKey of [...this.baseCache.keys()]) {
+      if (!next.has(flagKey)) {
+        this.baseCache.delete(flagKey);
+      }
+    }
+    for (const [flagKey, perFlag] of [...this.contextCache.entries()]) {
+      if (!next.has(flagKey)) {
+        this.contextCacheSize -= perFlag.size;
+        this.contextCache.delete(flagKey);
       }
     }
   }
@@ -1466,11 +1624,13 @@ export class FlaggrClient implements FlaggrClientInstance {
    */
   private refreshCachedFlag(flagKey: string, flag: FlagConfig): void {
     const hasListeners = this.flagChangeListeners.has(flagKey);
-    const cached = this.cache.get(flagKey);
-    if (!hasListeners && !cached) return;
+    const cached = this.baseCache.get(flagKey);
+    const hasContextCached = this.contextCache.has(flagKey);
+    if (!hasListeners && !cached && !hasContextCached) return;
     // Config changed: what's cached for any context, per-call ones included,
     // is stale. A remote-only flag is refetched by its next evaluation.
     this.deleteFlagCacheEntries(flagKey);
+    if (!hasListeners && !cached) return;
     if (!isLocallyEvaluable(flag)) return;
     const evaluated = Evaluator.evaluate(flag, this.context);
     const changed =
@@ -1656,7 +1816,7 @@ export class FlaggrClient implements FlaggrClientInstance {
       const changeEvent: FlagChangeEvent = {
         flagKey: data.flagKey,
         newValue: data.value as FlagValue,
-        oldValue: this.cache.get(data.flagKey)?.value,
+        oldValue: this.baseCache.get(data.flagKey)?.value,
       };
 
       // Update cache

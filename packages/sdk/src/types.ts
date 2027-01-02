@@ -144,6 +144,8 @@ export interface FlaggrConfig {
   plugins?: FlaggrPlugin[];
   /** Cache TTL in milliseconds (default: 10000) */
   cacheTtl?: number;
+  /** Maximum cached evaluation entries kept in memory (default: 10000) */
+  maxCacheEntries?: number;
   /** Enable real-time flag updates via SSE — deprecated alias for `updateMode: "stream"` */
   enableStreaming?: boolean;
   /**

@@ -217,6 +217,39 @@ describe("FlaggrClient", () => {
   });
 });
 
+describe("FlaggrClient evaluateBatch and plugins", () => {
+  function batchClient(answer: () => Promise<unknown>) {
+    vi.stubGlobal("fetch", answer);
+    const plugin = { name: "observer", onEvaluateComplete: vi.fn(), onEvaluateError: vi.fn() } satisfies FlaggrPlugin;
+    const client = new FlaggrClient({ apiUrl: "https://flaggr.test", serviceId: "web", plugins: [plugin] });
+    return { client, plugin };
+  }
+  const requests = [
+    { flagKey: "a", defaultValue: false },
+    { flagKey: "b", defaultValue: false },
+  ];
+
+  it("tells plugins which flags failed and which didn't", async () => {
+    // "b" is left out of the answer.
+    const { client, plugin } = batchClient(
+      async () => ({ ok: true, json: async () => ({ flags: { a: { flagKey: "a", value: true, reason: "STATIC" } } }) })
+    );
+    await client.evaluateBatch(requests);
+    expect(plugin.onEvaluateComplete.mock.calls.map(([key]) => key)).toEqual(["a"]);
+    expect(plugin.onEvaluateError.mock.calls).toEqual([["b", expect.any(Error), expect.any(Number)]]);
+    client.destroy();
+  });
+
+  it("reports every flag of a batch whose request failed", async () => {
+    const { client, plugin } = batchClient(async () => ({ ok: false, status: 503 }));
+    const results = await client.evaluateBatch(requests);
+    expect(results.get("a")).toMatchObject({ value: false, reason: "ERROR" });
+    expect(plugin.onEvaluateError.mock.calls.map(([key]) => key)).toEqual(["a", "b"]);
+    expect(plugin.onEvaluateComplete).not.toHaveBeenCalled();
+    client.destroy();
+  });
+});
+
 describe("FlaggrClient local evaluation", () => {
   it("evaluates bootstrap configuration locally with zero network", async () => {
     const fetchMock = vi.fn();
